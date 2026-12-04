@@ -1,0 +1,632 @@
+-- =====================================================================
+--  SISTEMA DE CURSOS, ASISTENCIA POR QR Y CERTIFICACION
+--  Motor: PostgreSQL 13 o superior  |  Cliente: pgAdmin 4
+--
+--  Decisiones de negocio incorporadas:
+--   * El VENDEDOR diligencia el 100 % de los datos del participante.
+--   * Cada vendedor pertenece a UNA sola marca (usuario.id_marca).
+--   * Invitacion/QR/certificado se envian por correo, WhatsApp o descarga
+--     (tabla envio).
+--   * NO hay recuperacion de sesiones: certifica solo quien asiste a todas.
+--   * La vigencia de la invitacion aun no esta definida: fecha_vencimiento
+--     es opcional (NULL = no vence).
+--   * La columna "U/D" del formulario anterior se descarta.
+--   * QR exclusivo por participante + sesion (grupo y dia): asistencia.qr_token
+--
+--  Uso: ejecutar completo en una base de datos vacia (Query Tool).
+-- =====================================================================
+
+CREATE EXTENSION IF NOT EXISTS btree_gist;   -- evita cruces de horario del educador
+
+-- =====================================================================
+-- 1. SEGURIDAD
+-- =====================================================================
+CREATE TABLE rol (
+    id_rol   smallint    PRIMARY KEY,
+    nombre   varchar(30) NOT NULL UNIQUE
+);
+
+INSERT INTO rol (id_rol, nombre) VALUES
+    (1, 'administrador'),
+    (2, 'vendedor'),
+    (3, 'educador');
+
+CREATE TABLE marca (
+    id_marca    integer     GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nombre      varchar(80) NOT NULL UNIQUE,
+    activa      boolean     NOT NULL DEFAULT true,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE usuario (
+    id_usuario     integer      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_rol         smallint     NOT NULL REFERENCES rol (id_rol),
+    id_marca       integer      REFERENCES marca (id_marca),
+    nombre         varchar(150) NOT NULL,
+    correo         varchar(150) NOT NULL,
+    password_hash  text         NOT NULL,
+    activo         boolean      NOT NULL DEFAULT true,
+    created_at     timestamptz  NOT NULL DEFAULT now(),
+    updated_at     timestamptz  NOT NULL DEFAULT now(),
+    -- el vendedor DEBE tener marca; administrador y educador NO
+    CONSTRAINT ck_usuario_marca CHECK (
+        (id_rol = 2 AND id_marca IS NOT NULL) OR
+        (id_rol <> 2 AND id_marca IS NULL)
+    )
+);
+CREATE UNIQUE INDEX ux_usuario_correo ON usuario (lower(correo));
+CREATE INDEX ix_usuario_marca ON usuario (id_marca);
+
+-- =====================================================================
+-- 2. CATALOGO ACADEMICO
+-- =====================================================================
+CREATE TABLE curso (
+    id_curso     integer      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_marca     integer      NOT NULL REFERENCES marca (id_marca),
+    nombre       varchar(150) NOT NULL,
+    descripcion  text,
+    estado       varchar(10)  NOT NULL DEFAULT 'activo'
+                 CHECK (estado IN ('activo', 'inactivo')),
+    created_at   timestamptz  NOT NULL DEFAULT now(),
+    UNIQUE (id_marca, nombre)
+);
+CREATE INDEX ix_curso_marca ON curso (id_marca);
+
+CREATE TABLE modulo (
+    id_modulo    integer      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_curso     integer      NOT NULL REFERENCES curso (id_curso),
+    numero       smallint     NOT NULL CHECK (numero > 0),
+    nombre       varchar(150) NOT NULL,
+    descripcion  text,
+    UNIQUE (id_curso, numero),
+    UNIQUE (id_modulo, id_curso)              -- soporta FK compuesta desde sesion
+);
+
+CREATE TABLE grupo (
+    id_grupo      integer     GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_curso      integer     NOT NULL REFERENCES curso (id_curso),
+    codigo_grupo  varchar(30) NOT NULL UNIQUE,
+    modalidad     varchar(10) NOT NULL DEFAULT 'presencial'
+                  CHECK (modalidad IN ('presencial', 'virtual')),
+    cupo          smallint    NOT NULL CHECK (cupo > 0),
+    fecha_inicio  date        NOT NULL,
+    fecha_fin     date        NOT NULL,
+    estado        varchar(12) NOT NULL DEFAULT 'abierto'
+                  CHECK (estado IN ('abierto', 'en_curso', 'finalizado', 'cancelado')),
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    CHECK (fecha_fin >= fecha_inicio),
+    UNIQUE (id_grupo, id_curso)               -- soporta FK compuesta desde sesion
+);
+CREATE INDEX ix_grupo_curso ON grupo (id_curso);
+
+-- =====================================================================
+-- 3. CLIENTES Y PARTICIPANTES  (directorio reutilizable)
+-- =====================================================================
+CREATE TABLE cliente (
+    id_cliente          integer      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    codigo_sap          varchar(30)  UNIQUE,                 -- opcional: hay prospectos sin codigo
+    nombre_propietario  varchar(150) NOT NULL,
+    telefono            varchar(20),
+    es_cliente          boolean      NOT NULL DEFAULT false,
+    solicita_contacto   boolean      NOT NULL DEFAULT false, -- "aun no soy cliente, contactenme"
+    created_at          timestamptz  NOT NULL DEFAULT now(),
+    updated_at          timestamptz  NOT NULL DEFAULT now(),
+    CHECK (codigo_sap IS NULL OR btrim(codigo_sap) <> '')
+);
+
+CREATE TABLE participante (
+    id_participante  integer      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_cliente       integer      NOT NULL REFERENCES cliente (id_cliente),
+    nombre           varchar(150) NOT NULL,
+    cedula           varchar(20)  NOT NULL UNIQUE CHECK (cedula ~ '^[0-9]+$'),
+    correo           varchar(150) NOT NULL,
+    telefono         varchar(20)  NOT NULL,
+    ciudad           varchar(80),
+    direccion        varchar(200),
+    barrio           varchar(100),
+    eps              varchar(80),            -- obligatoria solo en cursos presenciales
+    created_at       timestamptz  NOT NULL DEFAULT now(),
+    updated_at       timestamptz  NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_participante_cliente ON participante (id_cliente);
+
+CREATE TABLE contacto_emergencia (
+    id_contacto      integer      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_participante  integer      NOT NULL REFERENCES participante (id_participante) ON DELETE CASCADE,
+    nombre           varchar(150) NOT NULL,
+    parentesco       varchar(50)  NOT NULL,
+    telefono         varchar(20)  NOT NULL
+);
+CREATE INDEX ix_contacto_participante ON contacto_emergencia (id_participante);
+
+-- =====================================================================
+-- 4. INVITACIONES E INSCRIPCIONES
+-- =====================================================================
+CREATE TABLE invitacion (
+    id_invitacion      integer     GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_cliente         integer     NOT NULL REFERENCES cliente (id_cliente),
+    id_grupo           integer     NOT NULL REFERENCES grupo (id_grupo),
+    id_vendedor        integer     NOT NULL REFERENCES usuario (id_usuario),
+    cupos_asignados    smallint    NOT NULL CHECK (cupos_asignados > 0),
+    fecha_envio        timestamptz NOT NULL DEFAULT now(),
+    fecha_vencimiento  timestamptz,                         -- NULL = vigencia aun no definida
+    estado             varchar(12) NOT NULL DEFAULT 'enviada'
+                       CHECK (estado IN ('enviada', 'completada', 'vencida', 'cancelada')),
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    CHECK (fecha_vencimiento IS NULL OR fecha_vencimiento >= fecha_envio)
+);
+CREATE INDEX ix_invitacion_cliente  ON invitacion (id_cliente);
+CREATE INDEX ix_invitacion_grupo    ON invitacion (id_grupo);
+CREATE INDEX ix_invitacion_vendedor ON invitacion (id_vendedor);
+
+CREATE TABLE inscripcion (
+    id_inscripcion   integer     GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_invitacion    integer     REFERENCES invitacion (id_invitacion),
+    id_grupo         integer     NOT NULL REFERENCES grupo (id_grupo),
+    id_participante  integer     NOT NULL REFERENCES participante (id_participante),
+    id_vendedor      integer     NOT NULL REFERENCES usuario (id_usuario),
+    fecha_registro   timestamptz NOT NULL DEFAULT now(),
+    estado           varchar(12) NOT NULL DEFAULT 'confirmada'
+                     CHECK (estado IN ('confirmada', 'cancelada')),
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    updated_at       timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (id_grupo, id_participante),             -- no inscribir dos veces en el mismo grupo
+    UNIQUE (id_inscripcion, id_grupo)               -- soporta FK compuesta desde asistencia
+);
+CREATE INDEX ix_inscripcion_participante ON inscripcion (id_participante);
+CREATE INDEX ix_inscripcion_vendedor     ON inscripcion (id_vendedor);
+CREATE INDEX ix_inscripcion_invitacion   ON inscripcion (id_invitacion);
+
+-- =====================================================================
+-- 5. OPERACION: SESIONES, ASISTENCIA (QR) Y CERTIFICACION
+-- =====================================================================
+-- Una sesion = un dia = un modulo del curso del grupo.
+CREATE TABLE sesion (
+    id_sesion    integer      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_grupo     integer      NOT NULL,
+    id_curso     integer      NOT NULL,
+    id_modulo    integer      NOT NULL,
+    id_educador  integer      NOT NULL REFERENCES usuario (id_usuario),
+    fecha        date         NOT NULL,
+    hora_inicio  time         NOT NULL,
+    hora_fin     time         NOT NULL,
+    lugar        varchar(150) NOT NULL,           -- en virtual: plataforma / enlace
+    direccion    varchar(200),
+    estado       varchar(12)  NOT NULL DEFAULT 'programada'
+                 CHECK (estado IN ('programada', 'realizada', 'cancelada')),
+    created_at   timestamptz  NOT NULL DEFAULT now(),
+    updated_at   timestamptz  NOT NULL DEFAULT now(),
+    CHECK (hora_fin > hora_inicio),
+    -- el modulo y el grupo deben pertenecer al MISMO curso
+    FOREIGN KEY (id_grupo,  id_curso) REFERENCES grupo  (id_grupo,  id_curso),
+    FOREIGN KEY (id_modulo, id_curso) REFERENCES modulo (id_modulo, id_curso),
+    UNIQUE (id_sesion, id_grupo),                 -- soporta FK compuesta desde asistencia
+    -- un educador no puede tener dos sesiones que se crucen en horario
+    EXCLUDE USING gist (
+        id_educador WITH =,
+        tsrange(fecha + hora_inicio, fecha + hora_fin) WITH &&
+    ) WHERE (estado <> 'cancelada')
+);
+-- un modulo se dicta una sola vez por grupo (las canceladas no cuentan)
+CREATE UNIQUE INDEX ux_sesion_grupo_modulo ON sesion (id_grupo, id_modulo) WHERE estado <> 'cancelada';
+CREATE INDEX ix_sesion_educador ON sesion (id_educador);
+CREATE INDEX ix_sesion_fecha    ON sesion (fecha);
+
+CREATE TABLE asistencia (
+    id_asistencia   integer     GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_inscripcion  integer     NOT NULL,
+    id_sesion       integer     NOT NULL,
+    id_grupo        integer     NOT NULL,
+    qr_token        uuid        NOT NULL UNIQUE DEFAULT gen_random_uuid(),  -- QR de este participante en esta sesion
+    estado          varchar(10) NOT NULL DEFAULT 'pendiente'
+                    CHECK (estado IN ('pendiente', 'presente', 'ausente')),
+    metodo          varchar(10) CHECK (metodo IN ('qr', 'manual')),
+    id_educador     integer     REFERENCES usuario (id_usuario),            -- quien registro
+    fecha_escaneo   timestamptz,
+    justificacion   text,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (id_inscripcion, id_sesion),                                     -- una asistencia por sesion
+    -- la inscripcion y la sesion deben ser del MISMO grupo
+    FOREIGN KEY (id_inscripcion, id_grupo) REFERENCES inscripcion (id_inscripcion, id_grupo),
+    FOREIGN KEY (id_sesion,      id_grupo) REFERENCES sesion      (id_sesion,      id_grupo),
+    CHECK (estado <> 'presente'
+           OR (fecha_escaneo IS NOT NULL AND id_educador IS NOT NULL AND metodo IS NOT NULL)),
+    CHECK (metodo IS DISTINCT FROM 'manual' OR btrim(coalesce(justificacion, '')) <> '')
+);
+CREATE INDEX ix_asistencia_sesion ON asistencia (id_sesion);
+
+CREATE TABLE certificacion (
+    id_certificacion    integer     GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_inscripcion      integer     NOT NULL UNIQUE REFERENCES inscripcion (id_inscripcion),  -- maximo uno
+    fecha_emision       timestamptz NOT NULL DEFAULT now(),
+    codigo_certificado  varchar(30) NOT NULL UNIQUE
+        DEFAULT ('CERT-' || to_char(now(), 'YYYY') || '-' ||
+                 upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8))),
+    estado              varchar(10) NOT NULL DEFAULT 'vigente'
+                        CHECK (estado IN ('vigente', 'anulado'))
+);
+
+-- Registro de envios: invitacion, QR o certificado por correo / WhatsApp / descarga
+CREATE TABLE envio (
+    id_envio          integer      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tipo              varchar(12)  NOT NULL CHECK (tipo IN ('invitacion', 'qr', 'certificado')),
+    canal             varchar(10)  NOT NULL CHECK (canal IN ('correo', 'whatsapp', 'descarga')),
+    id_invitacion     integer      REFERENCES invitacion (id_invitacion),
+    id_asistencia     integer      REFERENCES asistencia (id_asistencia),
+    id_certificacion  integer      REFERENCES certificacion (id_certificacion),
+    destinatario      varchar(150),                         -- correo o telefono (NULL en descarga)
+    estado            varchar(12)  NOT NULL DEFAULT 'enviado'
+                      CHECK (estado IN ('enviado', 'fallido', 'descargado')),
+    id_usuario        integer      REFERENCES usuario (id_usuario),
+    fecha             timestamptz  NOT NULL DEFAULT now(),
+    CHECK (
+        (tipo = 'invitacion'  AND id_invitacion    IS NOT NULL AND id_asistencia IS NULL     AND id_certificacion IS NULL) OR
+        (tipo = 'qr'          AND id_asistencia    IS NOT NULL AND id_invitacion IS NULL     AND id_certificacion IS NULL) OR
+        (tipo = 'certificado' AND id_certificacion IS NOT NULL AND id_invitacion IS NULL     AND id_asistencia    IS NULL)
+    ),
+    CHECK ((canal = 'descarga') = (destinatario IS NULL))
+);
+CREATE INDEX ix_envio_invitacion    ON envio (id_invitacion);
+CREATE INDEX ix_envio_asistencia    ON envio (id_asistencia);
+CREATE INDEX ix_envio_certificacion ON envio (id_certificacion);
+
+-- =====================================================================
+-- 6. TRIGGERS Y REGLAS DE NEGOCIO
+-- =====================================================================
+
+-- 6.1 updated_at automatico
+CREATE FUNCTION fn_set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.updated_at := now();
+    RETURN NEW;
+END $$;
+
+DO $$
+DECLARE t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['usuario','cliente','participante','grupo','sesion','inscripcion'] LOOP
+        EXECUTE format(
+            'CREATE TRIGGER trg_%1$s_updated BEFORE UPDATE ON %1$I
+             FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at()', t);
+    END LOOP;
+END $$;
+
+-- 6.2 Valida que un usuario referenciado tenga el rol correcto y este activo
+--     Argumentos: columna, id_rol requerido, nombre del rol
+CREATE FUNCTION fn_check_rol() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE v_id integer;
+BEGIN
+    v_id := (to_jsonb(NEW) ->> TG_ARGV[0])::integer;
+    IF v_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM usuario
+        WHERE id_usuario = v_id AND id_rol = TG_ARGV[1]::smallint AND activo
+    ) THEN
+        RAISE EXCEPTION 'El usuario % no es un % activo (campo %).', v_id, TG_ARGV[2], TG_ARGV[0];
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_invitacion_rol  BEFORE INSERT OR UPDATE OF id_vendedor ON invitacion
+    FOR EACH ROW EXECUTE FUNCTION fn_check_rol('id_vendedor', '2', 'vendedor');
+CREATE TRIGGER trg_inscripcion_rol BEFORE INSERT OR UPDATE OF id_vendedor ON inscripcion
+    FOR EACH ROW EXECUTE FUNCTION fn_check_rol('id_vendedor', '2', 'vendedor');
+CREATE TRIGGER trg_sesion_rol      BEFORE INSERT OR UPDATE OF id_educador ON sesion
+    FOR EACH ROW EXECUTE FUNCTION fn_check_rol('id_educador', '3', 'educador');
+CREATE TRIGGER trg_asistencia_rol  BEFORE INSERT OR UPDATE OF id_educador ON asistencia
+    FOR EACH ROW EXECUTE FUNCTION fn_check_rol('id_educador', '3', 'educador');
+
+-- 6.3 Validacion de invitaciones: grupo abierto y vendedor de la marca del curso
+CREATE FUNCTION fn_validar_invitacion() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    g grupo%ROWTYPE;
+    v_marca_curso integer;
+    v_marca_vendedor integer;
+BEGIN
+    SELECT * INTO g FROM grupo WHERE id_grupo = NEW.id_grupo;
+    IF g.estado <> 'abierto' THEN
+        RAISE EXCEPTION 'El grupo % no esta abierto para invitaciones.', g.codigo_grupo;
+    END IF;
+    SELECT id_marca INTO v_marca_curso    FROM curso   WHERE id_curso   = g.id_curso;
+    SELECT id_marca INTO v_marca_vendedor FROM usuario WHERE id_usuario = NEW.id_vendedor;
+    IF v_marca_curso IS DISTINCT FROM v_marca_vendedor THEN
+        RAISE EXCEPTION 'El vendedor no pertenece a la marca de este curso.';
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_invitacion_validar BEFORE INSERT ON invitacion
+    FOR EACH ROW EXECUTE FUNCTION fn_validar_invitacion();
+
+-- 6.4 Validacion de inscripciones: cupo, marca, EPS/contacto (presencial), invitacion
+CREATE FUNCTION fn_validar_inscripcion() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    g   grupo%ROWTYPE;
+    p   participante%ROWTYPE;
+    inv invitacion%ROWTYPE;
+    v_ocupados       integer;
+    v_marca_curso    integer;
+    v_marca_vendedor integer;
+BEGIN
+    IF NEW.estado <> 'confirmada' THEN RETURN NEW; END IF;
+    IF TG_OP = 'UPDATE' AND OLD.estado = 'confirmada'
+       AND OLD.id_grupo = NEW.id_grupo AND OLD.id_participante = NEW.id_participante THEN
+        RETURN NEW;
+    END IF;
+
+    -- bloquea el grupo para evitar sobrecupo por inscripciones simultaneas
+    SELECT * INTO g FROM grupo WHERE id_grupo = NEW.id_grupo FOR UPDATE;
+    IF g.estado <> 'abierto' THEN
+        RAISE EXCEPTION 'El grupo % no esta abierto para inscripciones.', g.codigo_grupo;
+    END IF;
+
+    SELECT count(*) INTO v_ocupados
+    FROM inscripcion
+    WHERE id_grupo = NEW.id_grupo AND estado = 'confirmada'
+      AND id_inscripcion <> NEW.id_inscripcion;
+    IF v_ocupados >= g.cupo THEN
+        RAISE EXCEPTION 'El grupo % no tiene cupos disponibles.', g.codigo_grupo;
+    END IF;
+
+    SELECT id_marca INTO v_marca_curso    FROM curso   WHERE id_curso   = g.id_curso;
+    SELECT id_marca INTO v_marca_vendedor FROM usuario WHERE id_usuario = NEW.id_vendedor;
+    IF v_marca_curso IS DISTINCT FROM v_marca_vendedor THEN
+        RAISE EXCEPTION 'El vendedor no pertenece a la marca de este curso.';
+    END IF;
+
+    SELECT * INTO p FROM participante WHERE id_participante = NEW.id_participante;
+
+    IF g.modalidad = 'presencial' THEN
+        IF p.eps IS NULL OR btrim(p.eps) = '' THEN
+            RAISE EXCEPTION 'La EPS es obligatoria en cursos presenciales.';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM contacto_emergencia WHERE id_participante = p.id_participante) THEN
+            RAISE EXCEPTION 'El contacto de emergencia es obligatorio en cursos presenciales.';
+        END IF;
+    END IF;
+
+    IF NEW.id_invitacion IS NOT NULL THEN
+        SELECT * INTO inv FROM invitacion WHERE id_invitacion = NEW.id_invitacion FOR UPDATE;
+        IF inv.id_grupo <> NEW.id_grupo THEN
+            RAISE EXCEPTION 'La invitacion corresponde a otro grupo.';
+        END IF;
+        IF inv.id_cliente <> p.id_cliente THEN
+            RAISE EXCEPTION 'El participante no pertenece al cliente invitado.';
+        END IF;
+        IF inv.estado <> 'enviada' THEN
+            RAISE EXCEPTION 'La invitacion no esta vigente (estado: %).', inv.estado;
+        END IF;
+        IF inv.fecha_vencimiento IS NOT NULL AND now() > inv.fecha_vencimiento THEN
+            RAISE EXCEPTION 'La invitacion esta vencida.';
+        END IF;
+        SELECT count(*) INTO v_ocupados
+        FROM inscripcion
+        WHERE id_invitacion = NEW.id_invitacion AND estado = 'confirmada'
+          AND id_inscripcion <> NEW.id_inscripcion;
+        IF v_ocupados >= inv.cupos_asignados THEN
+            RAISE EXCEPTION 'La invitacion ya uso todos sus cupos.';
+        END IF;
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_inscripcion_validar
+    BEFORE INSERT OR UPDATE OF estado, id_grupo, id_participante ON inscripcion
+    FOR EACH ROW EXECUTE FUNCTION fn_validar_inscripcion();
+
+-- 6.5 Al confirmar una inscripcion: genera un registro de asistencia (con su QR)
+--     por cada sesion del grupo. Al cancelar: elimina las pendientes.
+CREATE FUNCTION fn_post_inscripcion() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.estado = 'confirmada' THEN
+        INSERT INTO asistencia (id_inscripcion, id_sesion, id_grupo)
+        SELECT NEW.id_inscripcion, s.id_sesion, s.id_grupo
+        FROM sesion s
+        WHERE s.id_grupo = NEW.id_grupo AND s.estado <> 'cancelada'
+        ON CONFLICT (id_inscripcion, id_sesion) DO NOTHING;
+
+        IF NEW.id_invitacion IS NOT NULL THEN
+            UPDATE invitacion i
+            SET estado = 'completada'
+            WHERE i.id_invitacion = NEW.id_invitacion
+              AND i.estado = 'enviada'
+              AND (SELECT count(*) FROM inscripcion x
+                   WHERE x.id_invitacion = i.id_invitacion AND x.estado = 'confirmada')
+                  >= i.cupos_asignados;
+        END IF;
+    ELSIF NEW.estado = 'cancelada' THEN
+        DELETE FROM asistencia
+        WHERE id_inscripcion = NEW.id_inscripcion AND estado = 'pendiente';
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_inscripcion_post
+    AFTER INSERT OR UPDATE OF estado ON inscripcion
+    FOR EACH ROW EXECUTE FUNCTION fn_post_inscripcion();
+
+-- 6.6 Al programar una sesion: genera la asistencia (QR) de los inscritos
+CREATE FUNCTION fn_post_sesion() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO asistencia (id_inscripcion, id_sesion, id_grupo)
+    SELECT i.id_inscripcion, NEW.id_sesion, NEW.id_grupo
+    FROM inscripcion i
+    WHERE i.id_grupo = NEW.id_grupo AND i.estado = 'confirmada'
+    ON CONFLICT (id_inscripcion, id_sesion) DO NOTHING;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_sesion_post AFTER INSERT ON sesion
+    FOR EACH ROW EXECUTE FUNCTION fn_post_sesion();
+
+-- 6.7 Certificacion: solo si asistio a TODAS las sesiones (sin recuperacion)
+CREATE FUNCTION fn_validar_certificacion() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    v_grupo     integer;
+    v_curso     integer;
+    v_modulos   integer;
+    v_sesiones  integer;
+    v_presentes integer;
+BEGIN
+    SELECT i.id_grupo, g.id_curso INTO v_grupo, v_curso
+    FROM inscripcion i JOIN grupo g ON g.id_grupo = i.id_grupo
+    WHERE i.id_inscripcion = NEW.id_inscripcion AND i.estado = 'confirmada';
+    IF v_grupo IS NULL THEN
+        RAISE EXCEPTION 'La inscripcion no existe o no esta confirmada.';
+    END IF;
+
+    SELECT count(*) INTO v_modulos  FROM modulo WHERE id_curso = v_curso;
+    SELECT count(*) INTO v_sesiones FROM sesion WHERE id_grupo = v_grupo AND estado <> 'cancelada';
+    SELECT count(*) INTO v_presentes
+    FROM asistencia a JOIN sesion s ON s.id_sesion = a.id_sesion
+    WHERE a.id_inscripcion = NEW.id_inscripcion
+      AND a.estado = 'presente' AND s.estado <> 'cancelada';
+
+    IF v_modulos = 0 OR v_sesiones < v_modulos OR v_presentes < v_sesiones THEN
+        RAISE EXCEPTION 'No se puede certificar: asistio a % de % sesiones (el curso tiene % modulos).',
+                        v_presentes, v_sesiones, v_modulos;
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_certificacion_validar BEFORE INSERT ON certificacion
+    FOR EACH ROW EXECUTE FUNCTION fn_validar_certificacion();
+
+-- =====================================================================
+-- 7. FUNCIONES DE USO DIARIO (las llama la aplicacion)
+-- =====================================================================
+
+-- 7.1 El educador escanea el QR
+--     NOTA: permite escanear a cualquier educador activo (pendiente de confirmar con el cliente).
+CREATE FUNCTION registrar_asistencia_qr(p_qr uuid, p_id_educador integer)
+RETURNS TABLE (o_id_asistencia integer, o_participante varchar, o_modulo varchar, o_fecha_escaneo timestamptz)
+LANGUAGE plpgsql AS $$
+DECLARE
+    a     asistencia%ROWTYPE;
+    s     sesion%ROWTYPE;
+    v_hoy date := (now() AT TIME ZONE 'America/Bogota')::date;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM usuario WHERE id_usuario = p_id_educador AND id_rol = 3 AND activo) THEN
+        RAISE EXCEPTION 'Usuario no autorizado para registrar asistencia.';
+    END IF;
+
+    SELECT * INTO a FROM asistencia WHERE qr_token = p_qr FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'QR invalido.'; END IF;
+    IF a.estado = 'presente' THEN RAISE EXCEPTION 'Este QR ya fue usado.'; END IF;
+    IF a.estado = 'ausente'  THEN RAISE EXCEPTION 'La sesion ya fue cerrada; use el registro manual con justificacion.'; END IF;
+
+    SELECT * INTO s FROM sesion WHERE id_sesion = a.id_sesion;
+    IF s.estado = 'cancelada' THEN RAISE EXCEPTION 'La sesion fue cancelada.'; END IF;
+    IF s.fecha <> v_hoy THEN
+        RAISE EXCEPTION 'El QR corresponde a la sesion del %, no a hoy.', s.fecha;
+    END IF;
+
+    UPDATE asistencia
+    SET estado = 'presente', metodo = 'qr', id_educador = p_id_educador, fecha_escaneo = now()
+    WHERE id_asistencia = a.id_asistencia;
+
+    RETURN QUERY
+    SELECT a.id_asistencia, p.nombre, m.nombre, now()
+    FROM inscripcion i
+    JOIN participante p ON p.id_participante = i.id_participante
+    JOIN modulo m       ON m.id_modulo = s.id_modulo
+    WHERE i.id_inscripcion = a.id_inscripcion;
+END $$;
+
+-- 7.2 Registro / correccion manual con justificacion
+CREATE FUNCTION registrar_asistencia_manual(p_id_asistencia integer, p_id_educador integer, p_justificacion text)
+RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    IF btrim(coalesce(p_justificacion, '')) = '' THEN
+        RAISE EXCEPTION 'La justificacion es obligatoria.';
+    END IF;
+    UPDATE asistencia
+    SET estado = 'presente', metodo = 'manual', id_educador = p_id_educador,
+        fecha_escaneo = now(), justificacion = p_justificacion
+    WHERE id_asistencia = p_id_asistencia;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Asistencia no encontrada.'; END IF;
+END $$;
+
+-- 7.3 Cierra la sesion: los pendientes pasan a ausente. Devuelve cuantos faltaron.
+CREATE FUNCTION cerrar_sesion(p_id_sesion integer) RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE v_ausentes integer;
+BEGIN
+    UPDATE asistencia SET estado = 'ausente'
+    WHERE id_sesion = p_id_sesion AND estado = 'pendiente';
+    GET DIAGNOSTICS v_ausentes = ROW_COUNT;
+    UPDATE sesion SET estado = 'realizada' WHERE id_sesion = p_id_sesion AND estado = 'programada';
+    RETURN v_ausentes;
+END $$;
+
+-- 7.4 Marca como vencidas las invitaciones cuya fecha ya paso (programar con pg_cron o desde la app)
+CREATE FUNCTION vencer_invitaciones() RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE v_n integer;
+BEGIN
+    UPDATE invitacion SET estado = 'vencida'
+    WHERE estado = 'enviada' AND fecha_vencimiento IS NOT NULL AND fecha_vencimiento < now();
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    RETURN v_n;
+END $$;
+
+-- =====================================================================
+-- 8. VISTAS PARA PORTALES Y REPORTES
+-- =====================================================================
+
+-- Ocupacion de cada grupo (inscritos vs cupo)
+CREATE VIEW v_ocupacion_grupo AS
+SELECT g.id_grupo, g.codigo_grupo, g.id_curso, c.nombre AS curso,
+       c.id_marca, m.nombre AS marca, g.modalidad, g.estado,
+       g.fecha_inicio, g.fecha_fin, g.cupo,
+       count(i.id_inscripcion) FILTER (WHERE i.estado = 'confirmada')            AS inscritos,
+       g.cupo - count(i.id_inscripcion) FILTER (WHERE i.estado = 'confirmada')   AS cupos_disponibles
+FROM grupo g
+JOIN curso c ON c.id_curso = g.id_curso
+JOIN marca m ON m.id_marca = c.id_marca
+LEFT JOIN inscripcion i ON i.id_grupo = g.id_grupo
+GROUP BY g.id_grupo, c.id_curso, c.nombre, c.id_marca, m.nombre;
+
+-- Portal del vendedor: filtrar por WHERE id_marca = <marca del vendedor>
+CREATE VIEW v_cursos_disponibles AS
+SELECT * FROM v_ocupacion_grupo
+WHERE estado = 'abierto' AND cupos_disponibles > 0;
+
+-- Avance de cada grupo: cuantos modulos/dias lleva
+CREATE VIEW v_avance_grupo AS
+SELECT g.id_grupo, g.codigo_grupo, c.nombre AS curso, g.estado,
+       tm.n AS total_modulos,
+       count(s.id_sesion) FILTER (WHERE s.estado <> 'cancelada') AS sesiones_programadas,
+       count(s.id_sesion) FILTER (WHERE s.estado = 'realizada')  AS sesiones_realizadas,
+       max(mo.numero)     FILTER (WHERE s.estado = 'realizada')  AS ultimo_modulo_realizado,
+       round(100.0 * count(s.id_sesion) FILTER (WHERE s.estado = 'realizada')
+             / NULLIF(tm.n, 0), 1)                                AS avance_pct
+FROM grupo g
+JOIN curso c ON c.id_curso = g.id_curso
+CROSS JOIN LATERAL (SELECT count(*) AS n FROM modulo x WHERE x.id_curso = g.id_curso) tm
+LEFT JOIN sesion s  ON s.id_grupo = g.id_grupo
+LEFT JOIN modulo mo ON mo.id_modulo = s.id_modulo
+GROUP BY g.id_grupo, c.nombre, tm.n;
+
+-- Avance de cada participante y si ya es apto para certificarse
+CREATE VIEW v_avance_participante AS
+SELECT i.id_inscripcion, g.id_grupo, g.codigo_grupo,
+       p.id_participante, p.nombre AS participante, p.cedula,
+       cl.nombre_propietario AS cliente,
+       tm.n AS total_modulos,
+       count(s.id_sesion) FILTER (WHERE s.estado <> 'cancelada')                          AS sesiones_programadas,
+       count(a.id_asistencia) FILTER (WHERE a.estado = 'presente' AND s.estado <> 'cancelada') AS asistencias,
+       count(a.id_asistencia) FILTER (WHERE a.estado = 'ausente'  AND s.estado <> 'cancelada') AS faltas,
+       (tm.n > 0
+        AND count(s.id_sesion) FILTER (WHERE s.estado <> 'cancelada') >= tm.n
+        AND count(a.id_asistencia) FILTER (WHERE a.estado = 'presente' AND s.estado <> 'cancelada')
+            = count(s.id_sesion) FILTER (WHERE s.estado <> 'cancelada'))                   AS apto_certificacion,
+       EXISTS (SELECT 1 FROM certificacion ct
+               WHERE ct.id_inscripcion = i.id_inscripcion AND ct.estado = 'vigente')       AS certificado_emitido
+FROM inscripcion i
+JOIN grupo g         ON g.id_grupo = i.id_grupo
+JOIN participante p  ON p.id_participante = i.id_participante
+JOIN cliente cl      ON cl.id_cliente = p.id_cliente
+CROSS JOIN LATERAL (SELECT count(*) AS n FROM modulo x WHERE x.id_curso = g.id_curso) tm
+LEFT JOIN sesion s      ON s.id_grupo = i.id_grupo
+LEFT JOIN asistencia a  ON a.id_sesion = s.id_sesion AND a.id_inscripcion = i.id_inscripcion
+WHERE i.estado = 'confirmada'
+GROUP BY i.id_inscripcion, g.id_grupo, p.id_participante, cl.id_cliente, tm.n;
